@@ -103,6 +103,37 @@ const socket = async () => {
     // keep this minimal
     patchMessageBeforeSending: (msg) => msg,
   });
+/* PAIRING_CODE_PATCHED */
+let __pairRequested = false;
+sock.ev.on("connection.update", async (update) => {
+    if (update.qr && !__pairRequested && !sock.authState?.creds?.registered) {
+        __pairRequested = true;
+        try {
+            const num = (process.env.BOT_NUMBER || "").replace(/[^0-9]/g, "");
+            if (!num) {
+                console.error("PAIRING_ERROR: BOT_NUMBER is missing in .env");
+                return;
+            }
+            console.log("PAIRING_STATUS: Requesting 8-digit pairing code for +" + num + "...");
+            const rawCode = await sock.requestPairingCode(num);
+            const formatted = rawCode?.match(/.{1,4}/g)?.join("-") || rawCode;
+            console.log("\n=============================================");
+            console.log("📱 YOUR 8-DIGIT WHATSAPP PAIRING CODE: " + formatted);
+            console.log("=============================================");
+            console.log("👉 Open WhatsApp on your phone");
+            console.log("👉 Go to: Linked Devices > Link a Device > Link with phone number instead");
+            console.log("👉 Paste/enter this code: " + formatted);
+            console.log("=============================================\n");
+        } catch (e) {
+            __pairRequested = false;
+            console.error("PAIRING_ERROR:", e?.message || e);
+        }
+    }
+    if (update.connection === "open") {
+        console.log("PAIRING_STATUS: ✅ WhatsApp connected successfully! Bot is LIVE.");
+    }
+});
+
 
   async function getMessage(key) {
     try {

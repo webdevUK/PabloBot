@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 
 // Redis enabled when: USE_REDIS !== "false" AND at least one Redis env var is set
 export const isRedisEnabled =

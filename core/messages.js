@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 
 import messageQueue from "../queue/messageQueue.js";
 import notifyOwner from "../notify/owner.js";
@@ -587,7 +587,7 @@ const getCommand = async (sock, msg, cache) => {
       if (
         isKnown &&
         resBotOn == false &&
-        !(command.startsWith("group") || command.startsWith("dev") || command === "toggle")
+        !(command.startsWith("group") || command.startsWith("dev") || command === "toggle" || command === "activate" || command === "deactivate" || command === "help" || command === "a")
       ) {
         return sendMessageWTyping(from, {
           text:

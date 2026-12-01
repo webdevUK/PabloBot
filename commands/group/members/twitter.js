@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 import { TwitterApi } from "twitter-api-v2";
 import fs from "fs";
 import axios from "axios";

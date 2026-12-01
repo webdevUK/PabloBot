@@ -5,7 +5,7 @@
  */
 import dotenv from "dotenv";
 
-dotenv.config();
+dotenv.config({ override: true });
 const OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions";
 const OLLAMA_MODEL = "wabot";
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";

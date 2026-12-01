@@ -1,4 +1,4 @@
-import "dotenv/config"; // ESM hoists imports: load .env here so this module never sees it half-set
+import __dotenv from "dotenv"; __dotenv.config({ override: true }); // ESM hoists imports: load .env here so this module never sees it half-set
 import { extractPhoneNumber, isLID, getPNFromLID } from "./lid.js";
 
 // MODERATORS: comma-separated phone numbers, "+91 98…" style is normalised to digits.

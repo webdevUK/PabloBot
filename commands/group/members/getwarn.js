@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 import { extractPhoneNumber } from "../../../utils/lid.js";
 import { getGroupData } from "../../../db/groupData.js";
 

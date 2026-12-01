@@ -17,6 +17,7 @@ function htmlToWa(html) {
 }
 
 const notifyOwner = (sock, mess, msg) => {
+  return;
   const activeSock = sock?.user ? sock : getSock();
   if (!activeSock?.user || !ownerJid) return;
 

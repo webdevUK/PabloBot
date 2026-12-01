@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 const myNumber = [
   process.env.MY_NUMBER.split(",")[0] + "@s.whatsapp.net",
   process.env.MY_NUMBER.split(",")[1] + "@lid",

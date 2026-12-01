@@ -65,6 +65,7 @@
     },
   },
   "trustedDependencies": [
+    "ffmpeg-static",
     "baileys",
     "youtube-dl-exec",
   ],

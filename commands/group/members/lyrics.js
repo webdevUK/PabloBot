@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 const GENIUS_ACCESS_SECRET = process.env.GENIUS_ACCESS_SECRET || "";
 
 const more = String.fromCharCode(8206);

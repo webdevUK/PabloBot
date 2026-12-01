@@ -1,7 +1,7 @@
 import dotenv from "dotenv";
 import { MongoClient, ServerApiVersion } from "mongodb";
 
-dotenv.config();
+dotenv.config({ override: true });
 
 const uri = process.env.MONGODB_KEY;
 const mdClient = new MongoClient(uri, {

@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 const REMOVE_BG_KEY = process.env.REMOVE_BG_KEY || "";
 const REMOVE_BG_URL = process.env.REMOVE_BG_URL || "https://api.remove.bg/v1.0/removebg";
 
