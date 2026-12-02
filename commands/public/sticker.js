@@ -301,8 +301,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
           `-preset`,
           `default`,
           `-an`,
-          `-vsync`,
-          `0`,
+          "-fps_mode", "passthrough",
         ])
         .toFormat("webp")
         .on("end", resolve)
