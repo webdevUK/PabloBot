@@ -35,6 +35,8 @@ export const isOwnerJid = (jid) => {
 export const isOwner = async (sock, jid, altJid, msg) => {
   if (isOwnerJid(jid) || isOwnerJid(altJid)) return true;
 
+  const senderNorm = normId(jid);
+  const altNorm = normId(altJid);
   const meIds = [
     sock?.user?.id,
     sock?.user?.lid,
@@ -42,7 +44,16 @@ export const isOwner = async (sock, jid, altJid, msg) => {
     sock?.authState?.creds?.me?.lid,
   ];
 
-  // Same-account self-hosted bot: message sent from the connected owner account
+  // Recognize the bot's own connected account (PN or LID) as owner
+  if (
+    meIds.some((id) => {
+      const n = normId(id);
+      return n && ((senderNorm && n === senderNorm) || (altNorm && n === altNorm));
+    })
+  ) {
+    return true;
+  }
+
   if (msg?.key?.fromMe && meIds.some((id) => isOwnerJid(id))) {
     return true;
   }
