@@ -134,44 +134,21 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
         ...(isGroup && ctx.participant ? { participant: ctx.participant } : {}),
       };
 
-      const quotedInner = unwrapMessage(ctx?.quotedMessage);
-      const isQuotedSticker = Boolean(quotedInner?.stickerMessage);
-
-      // WhatsApp's UI doesn't render sticker-reaction overlays on top of stickers,
-      // so send a quoted sticker reply instead when targeting a sticker message.
-      if (isQuotedSticker) {
-        const sent = await sock.relayMessage(
-          targetChat,
-          {
-            stickerMessage: {
-              ...stickerMessage,
-              contextInfo: {
-                stanzaId: ctx.stanzaId,
-                participant: isGroup ? ctx.participant : undefined,
-                quotedMessage: ctx.quotedMessage,
-              },
+      const sent = await sock.relayMessage(
+        targetChat,
+        {
+          messageContextInfo: {
+            messageSecret: randomBytes(32),
+            messageAssociation: {
+              associationType: 11,
+              parentMessageKey,
             },
           },
-          {}
-        );
-        if (typeof sent === "string") trackOwnId(sent);
-      } else {
-        const sent = await sock.relayMessage(
-          targetChat,
-          {
-            messageContextInfo: {
-              messageSecret: randomBytes(32),
-              messageAssociation: {
-                associationType: 11,
-                parentMessageKey,
-              },
-            },
-            stickerMessage,
-          },
-          {}
-        );
-        if (typeof sent === "string") trackOwnId(sent);
-      }
+          stickerMessage,
+        },
+        {}
+      );
+      if (typeof sent === "string") trackOwnId(sent);
     } catch (err) {
       mediaCache.delete(`${userId}:${invoked}`);
       console.error("[STIK REACT ERR]", err);
