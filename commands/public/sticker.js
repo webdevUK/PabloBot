@@ -1,5 +1,5 @@
-﻿import dotenv from "dotenv";
-dotenv.config();
+import dotenv from "dotenv";
+dotenv.config({ override: true });
 
 import { downloadMediaMessage } from "baileys";
 import WSF from "wa-sticker-formatter";
@@ -7,6 +7,13 @@ import memoryManager from "../../utils/memory.js";
 import { getMediaFlags } from "../../utils/mediaFlags.js";
 
 import ffmpeg from "fluent-ffmpeg";
+import { promisify } from "util";
+import { execFile } from "child_process";
+import { getMemberData } from "../../db/members.js";
+import { writeFile, readFile } from "fs/promises";
+import fs from "fs";
+
+const execFileAsync = promisify(execFile);
 
 let ffmpegPath1 = process.env.FFMPEG_PATH;
 
@@ -20,34 +27,56 @@ if (!ffmpegPath1) {
   }
 }
 
-// console.log(`🎬 FFmpeg (sticker): ${ffmpegPath1.split(/[\\/]/).pop()}`);
 ffmpeg.setFfmpegPath(ffmpegPath1);
 
-import { getMemberData } from "../../db/members.js";
-import { writeFile, readFile } from "fs/promises";
-import fs from "fs";
+// Derive ffprobe path alongside ffmpeg if available
+const ffprobePath1 = ffmpegPath1.endsWith("ffmpeg")
+  ? ffmpegPath1.replace(/ffmpeg$/, "ffprobe")
+  : "ffprobe";
+
+const MAX_SIZE_BYTES = 1000 * 1024; // 1000 KB hard target
+const MAX_VIDEO_DURATION_SEC = 30;
+const FINAL_CLIP_SECONDS = 10;
+
+async function getVideoDurationSec(filePath) {
+  try {
+    const { stdout } = await execFileAsync(ffprobePath1, [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "default=noprint_wrappers=1:nokey=1",
+      filePath,
+    ]);
+    const dur = parseFloat(String(stdout).trim());
+    return Number.isFinite(dur) && dur > 0 ? dur : null;
+  } catch {
+    return null;
+  }
+}
+
+function sliceHalfVideo(inputPath, halfDurationSec, outputPath) {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .inputOptions(["-ss", "0", "-t", String(halfDurationSec)])
+      .outputOptions(["-c", "copy", "-avoid_negative_ts", "make_zero"])
+      .on("end", resolve)
+      .on("error", reject)
+      .save(outputPath);
+  });
+}
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
   const getRandom = (ext = "") => memoryManager.generateTempFileName(ext);
   const { senderJid, type, content, sendMessageWTyping, evv, extendedMessageOriginal } = msgInfoObj;
   const memberData = await getMemberData(senderJid);
 
-  if (extendedMessageOriginal?.quotedMessage) {
+  if (msg.message?.extendedTextMessage && extendedMessageOriginal?.quotedMessage) {
     msg.message = extendedMessageOriginal.quotedMessage;
   }
 
   const { isMedia, isTaggedImage, isTaggedVideo } = getMediaFlags(type, content);
-
-  // if (!isGroup) {
-  // 	if (memberData.dmLimit <= 0) {
-  // 		return sendMessageWTyping(
-  // 			from,
-  // 			{ text: "You have used your monthly limit.\nWait for next month." },
-  // 			{ quoted: msg },
-  // 		);
-  // 	}
-  // 	member.updateOne({ _id: senderJid }, { $inc: { dmLimit: -1 } });
-  // }
 
   const savedStealText = memberData ? memberData.customStealText : null;
   let packName = savedStealText || "eva";
@@ -56,180 +85,237 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
   const isPackIncluded = args.includes("pack");
   const isAuthorIncluded = args.includes("author");
 
-  if (args.includes("nometadata") === false) {
-    packName = isPackIncluded ? evv.split("pack")[1].split("author")[0] : packName;
-    authorName = isAuthorIncluded ? evv.split("author")[1].split("pack")[0] : authorName;
+  if (!args.includes("nometadata") && typeof evv === "string") {
+    if (isPackIncluded && evv.includes("pack")) {
+      packName = evv.split("pack")[1].split("author")[0].trim() || packName;
+    }
+    if (isAuthorIncluded && evv.includes("author")) {
+      authorName = evv.split("author")[1].split("pack")[0].trim() || authorName;
+    }
   }
 
-  const qualityArg = args.find((a) => /^\d{1,3}$/.test(a));
-  const quality = qualityArg ? Math.min(100, Math.max(1, +qualityArg)) : 75;
+  // Default crop logic
+  let cropXExpr = `(iw-min(iw,ih))/2`;
+  let cropYExpr = `(ih-min(iw,ih))/2`;
 
-  const FOCAL_POINTS = ["top", "bottom", "left", "right", "center"];
-  const focalPoint = FOCAL_POINTS.find((p) => args.includes(p)) || "center";
-  const isCrop =
-    args.includes("crop") || args.includes("c") || FOCAL_POINTS.some((p) => args.includes(p));
+  const directions = ["left", "l", "right", "r", "up", "u", "down", "d"];
+  let dirFound = null;
+  let dirIndex = -1;
 
-  const buildCropFilter = (pos) => {
-    const s = `min(iw\\,ih)`;
-    const cx = `(iw-min(iw\\,ih))/2`;
-    const cy = `(ih-min(iw\\,ih))/2`;
-    const xMap = { center: cx, top: cx, bottom: cx, left: `0`, right: `iw-min(iw\\,ih)` };
-    const yMap = { center: cy, top: `0`, bottom: `ih-min(iw\\,ih)`, left: cy, right: cy };
-    return `crop=${s}:${s}:${xMap[pos]}:${yMap[pos]},scale=512:512,fps=fps=15`;
-  };
+  for (let i = 0; i < args.length; i++) {
+    if (directions.includes(args[i].toLowerCase())) {
+      dirFound = args[i].toLowerCase();
+      dirIndex = i;
+      break;
+    }
+  }
 
-  const isVideoType = type === "videoMessage" || isTaggedVideo;
+  if (dirFound) {
+    let percent = 100;
+    if (args[dirIndex + 1] && /^\d{1,3}$/.test(args[dirIndex + 1])) {
+      percent = Math.min(100, Math.max(0, parseInt(args[dirIndex + 1], 10)));
+    }
+    const p = percent / 100;
 
-  const outputOptions = isCrop
-    ? [
-        `-vcodec`,
-        `libwebp`,
-        `-vf`,
-        buildCropFilter(focalPoint),
-        `-lossless`,
-        `0`,
-        `-q:v`,
-        `${quality}`,
-        `-loop`,
-        `0`,
-        `-ss`,
-        `00:00:00.0`,
-        `-t`,
-        `00:00:09.0`,
-        `-preset`,
-        `default`,
-        `-an`,
-        `-s`,
-        `512:512`,
-      ]
-    : isVideoType
-      ? [
-          `-vcodec`,
-          `libwebp`,
-          `-vf`,
-          `scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:-1:-1:color=black@0,fps=fps=15`,
-          `-lossless`,
-          `0`,
-          `-q:v`,
-          `${quality}`,
-          `-loop`,
-          `0`,
-          `-t`,
-          `00:00:09.0`,
-          `-preset`,
-          `default`,
-          `-an`,
-        ]
-      : [
-          `-vcodec`,
-          `libwebp`,
-          `-vf`,
-          `scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p`,
-          `-lossless`,
-          `0`,
-          `-q:v`,
-          `${quality}`,
-          `-preset`,
-          `default`,
-          `-an`,
-        ];
+    if (dirFound === "left" || dirFound === "l") {
+      cropXExpr = `((iw-min(iw,ih))/2) * (1 - ${p})`;
+    } else if (dirFound === "right" || dirFound === "r") {
+      cropXExpr = `((iw-min(iw,ih))/2) * (1 + ${p})`;
+    } else if (dirFound === "up" || dirFound === "u") {
+      cropYExpr = `((ih-min(iw,ih))/2) * (1 - ${p})`;
+    } else if (dirFound === "down" || dirFound === "d") {
+      cropYExpr = `((ih-min(iw,ih))/2) * (1 + ${p})`;
+    }
+  }
 
-  const media = isTaggedImage ? getRandom(".png") : getRandom(".mp4");
+  const isGif = type === "imageMessage" && msg.message?.imageMessage?.mimetype === "image/gif";
+  const isVideoType = type === "videoMessage" || isTaggedVideo || isGif;
+
+  const media = isVideoType ? getRandom(".mp4") : getRandom(".png");
+  let preSlicedMedia = null;
 
   if (isMedia || isTaggedImage || isTaggedVideo) {
-    if (msg.message?.videoMessage?.seconds > 11) {
-      return sendMessageWTyping(from, { text: "Send less than 11 seconds." }, { quoted: msg });
-    }
-
     try {
       const buffer = await downloadMediaMessage(msg, "buffer", {});
       if (!buffer || buffer.length === 0) {
         return sendMessageWTyping(
           from,
           { text: "❌ Failed to download media. Please try again." },
-          { quoted: msg },
+          { quoted: msg }
         );
       }
 
       await writeFile(media, buffer);
 
-      // Verify file was written successfully
       if (!fs.existsSync(media)) {
         return sendMessageWTyping(
           from,
           { text: "❌ Failed to save media file. Please try again." },
-          { quoted: msg },
+          { quoted: msg }
         );
       }
 
-      await buildSticker(media);
+      let sourceForSticker = media;
+
+      if (isVideoType) {
+        const duration = await getVideoDurationSec(media);
+        if (duration !== null && duration > MAX_VIDEO_DURATION_SEC) {
+          memoryManager.safeUnlink(media);
+          return sendMessageWTyping(
+            from,
+            {
+              text: `❌ Video is too long (${duration.toFixed(1)}s). Only clips up to ${MAX_VIDEO_DURATION_SEC}s are supported.`,
+            },
+            { quoted: msg }
+          );
+        }
+
+        // Slicer logic: for clips in 20–30s range, cut in half first (e.g. 30s -> 15s) to ease processing
+        if (duration !== null && duration >= 20 && duration <= MAX_VIDEO_DURATION_SEC) {
+          preSlicedMedia = getRandom(".mp4");
+          const halfSec = Number((duration / 2).toFixed(2));
+          try {
+            await sliceHalfVideo(media, halfSec, preSlicedMedia);
+            sourceForSticker = preSlicedMedia;
+          } catch {
+            // Fall back to original media if stream-copy slice fails
+            memoryManager.safeUnlink(preSlicedMedia);
+            preSlicedMedia = null;
+            sourceForSticker = media;
+          }
+        }
+      }
+
+      await buildSticker(sourceForSticker);
     } catch (error) {
       memoryManager.safeUnlink(media);
+      if (preSlicedMedia) memoryManager.safeUnlink(preSlicedMedia);
+      console.error("[STICKER ERR]", error);
+
       if (error?.output?.statusCode === 400 || error?.message?.includes("No valid media URL")) {
         return sendMessageWTyping(
           from,
           {
             text: "❌ Can't download quoted media — WhatsApp strips download info from replies.\n\n*Fix:* Send the image/GIF/video *directly* with *-s* as caption instead of replying.",
           },
-          { quoted: msg },
+          { quoted: msg }
         );
       }
-      console.error("[STICKER ERR]", error.message);
       return sendMessageWTyping(
         from,
         { text: "❌ Failed to process media. Please try again." },
-        { quoted: msg },
+        { quoted: msg }
       );
+    } finally {
+      memoryManager.safeUnlink(media);
+      if (preSlicedMedia) memoryManager.safeUnlink(preSlicedMedia);
     }
   } else {
     sendMessageWTyping(from, { text: `❌ *Reply to an image or video*` }, { quoted: msg });
   }
 
-  function buildSticker(media) {
+  async function buildSticker(inputSource) {
     const ran = getRandom(".webp");
 
-    return new Promise((resolve, reject) => {
-      if (!fs.existsSync(media)) {
-        return reject(new Error("Input media file not found"));
+    // Start at full resolution/fps/quality; only compress further if output exceeds 1000 KB
+    const settings = {
+      width: 512,
+      height: 512,
+      fps: 15,
+      quality: 75,
+    };
+
+    const maxAttempts = 8;
+    let attempts = 0;
+
+    try {
+      while (attempts < maxAttempts) {
+        await processFFmpeg(inputSource, ran, settings, isVideoType);
+        const stats = fs.statSync(ran);
+
+        if (stats.size <= MAX_SIZE_BYTES) {
+          break;
+        }
+
+        attempts++;
+        console.log(
+          `[STICKER] Size ${Math.round(stats.size / 1024)}KB exceeds 1000KB. Compression pass ${attempts}...`
+        );
+
+        if (settings.quality > 35) {
+          settings.quality = Math.max(35, settings.quality - 15);
+        } else if (settings.fps > 12) {
+          settings.fps = Math.max(12, settings.fps - 3);
+        } else if (settings.width > 500) {
+          settings.width = 500;
+          settings.height = 500;
+        } else if (settings.width > 450) {
+          settings.width = 450;
+          settings.height = 450;
+        } else {
+          console.log("[STICKER] Reached minimum limits (fps>=12, size>=450). Sending best fit.");
+          break;
+        }
       }
 
-      ffmpeg(media)
-        .on("error", (err) => {
-          memoryManager.safeUnlink(media);
-          memoryManager.safeUnlink(ran);
-          reject(err);
-        })
-        .on("end", async () => {
-          try {
-            if (!fs.existsSync(ran)) throw new Error("Output sticker file not created");
-            const isVideoSticker = type === "videoMessage" || isTaggedVideo;
-            const stickerBuffer = isVideoSticker
-              ? await readFile(ran)
-              : await WSF.setMetadata(packName, authorName, ran);
-            await sendMessageWTyping(
-              from,
-              { sticker: Buffer.from(stickerBuffer) },
-              { quoted: msg },
-            );
-            resolve();
-          } catch (err) {
-            reject(err);
-          } finally {
-            memoryManager.safeUnlink(media);
-            memoryManager.safeUnlink(ran);
-          }
-        })
-        .addOutputOptions(outputOptions)
+      const stickerBuffer = isVideoType
+        ? await readFile(ran)
+        : await WSF.setMetadata(packName, authorName, ran);
+
+      await sendMessageWTyping(from, { sticker: Buffer.from(stickerBuffer) }, { quoted: msg });
+    } catch (err) {
+      console.error("[STICKER SEND ERR]", err);
+      throw err;
+    } finally {
+      memoryManager.safeUnlink(ran);
+    }
+  }
+
+  function processFFmpeg(inputPath, outputPath, set, isVid) {
+    return new Promise((resolve, reject) => {
+      const cropFilter = `crop=w='min(iw,ih)':h='min(iw,ih)':x='${cropXExpr}':y='${cropYExpr}',scale=${set.width}:${set.height},fps=${set.fps}`;
+      const cmd = ffmpeg(inputPath);
+
+      if (isVid) {
+        cmd.inputOptions([
+          "-ss",
+          "00:00:00.0",
+          "-t",
+          `00:00:${String(FINAL_CLIP_SECONDS).padStart(2, "0")}.0`,
+        ]);
+      }
+
+      cmd
+        .videoFilters(cropFilter)
+        .outputOptions([
+          `-vcodec`,
+          `libwebp`,
+          `-lossless`,
+          `0`,
+          `-compression_level`,
+          `6`,
+          `-q:v`,
+          `${set.quality}`,
+          `-loop`,
+          `0`,
+          `-preset`,
+          `default`,
+          `-an`,
+          `-vsync`,
+          `0`,
+        ])
         .toFormat("webp")
-        .save(ran);
+        .on("end", resolve)
+        .on("error", reject)
+        .save(outputPath);
     });
   }
 };
 
 export default () => ({
   cmd: ["sticker", "s"],
-  desc: "Turn an image or video into a sticker, with optional pack, author and crop settings.",
+  desc: "Turn an image or video (up to 30s) into a sticker with 10s trim and <1000KB auto-compression.",
   usage:
-    "sticker | s [1-100] [pack <packname>] [author <authorname>] [crop/c] [top|bottom|left|right|center] [nometadata]",
+    "sticker | s [pack <packname>] [author <authorname>] [left/right/up/down] [0-100] [nometadata]",
   handler,
 });
