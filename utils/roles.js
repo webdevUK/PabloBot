@@ -1,28 +1,49 @@
-import __dotenv from "dotenv"; __dotenv.config({ override: true }); // ESM hoists imports: load .env here so this module never sees it half-set
+import dotenv from "dotenv";
+dotenv.config({ override: true });
 import { extractPhoneNumber, isLID, getPNFromLID } from "./lid.js";
 
 const normId = (v = "") => String(v).split("@")[0].split(":")[0].replace(/\D/g, "");
+
+const getOwnerEntries = () => {
+  if (!process.env.MY_NUMBER) {
+    dotenv.config({ override: true });
+  }
+  return (process.env.MY_NUMBER ?? "")
+    .split(",")
+    .map((n) => normId(n))
+    .filter(Boolean);
+};
 
 // MODERATORS: comma-separated phone numbers, "+91 98…" style is normalised to digits.
 export const moderatorNumbers = (process.env.MODERATORS?.split(",") ?? [])
   .map((n) => n.replace(/\D/g, ""))
   .filter(Boolean);
 
-const ownerEntries = (process.env.MY_NUMBER ?? "")
-  .split(",")
-  .map((n) => normId(n))
-  .filter(Boolean);
-
 export const isOwnerJid = (jid) => {
   if (!jid) return false;
-  return ownerEntries.includes(normId(jid));
+  const target = normId(jid);
+  if (!target) return false;
+  const owners = getOwnerEntries();
+  if (owners.includes(target)) return true;
+  if (target.length >= 10) {
+    const tail = target.slice(-10);
+    return owners.some((o) => o.length >= 10 && o.slice(-10) === tail);
+  }
+  return false;
 };
 
 export const isOwner = async (sock, jid, altJid, msg) => {
   if (isOwnerJid(jid) || isOwnerJid(altJid)) return true;
 
-  // Same-account self-hosted bot: msg.key.fromMe is true and sock.user matches MY_NUMBER
-  if (msg?.key?.fromMe && (isOwnerJid(sock?.user?.id) || isOwnerJid(sock?.user?.lid))) {
+  const meIds = [
+    sock?.user?.id,
+    sock?.user?.lid,
+    sock?.authState?.creds?.me?.id,
+    sock?.authState?.creds?.me?.lid,
+  ];
+
+  // Same-account self-hosted bot: message sent from the connected owner account
+  if (msg?.key?.fromMe && meIds.some((id) => isOwnerJid(id))) {
     return true;
   }
 
