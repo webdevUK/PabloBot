@@ -5,23 +5,27 @@ import path from "path";
 
 const STORE_ROOT = path.resolve(process.cwd(), "data", "stik_reacts");
 const VALID_SLOTS = new Set(["1", "2", "3", "4", "5"]);
+const mediaCache = new Map();
 const ownMessageIds = new Set();
 
 const trackOwnId = (id) => {
   if (!id) return;
   ownMessageIds.add(id);
   if (ownMessageIds.size > 2000) {
-    const oldest = ownMessageIds.values().next().value;
-    ownMessageIds.delete(oldest);
+    ownMessageIds.delete(ownMessageIds.values().next().value);
   }
+};
+
+const normUser = (jid = "") => {
+  const digits = String(jid).split("@")[0].split(":")[0].replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits || "default";
 };
 
 const cleanId = (jid = "") =>
   String(jid).split("@")[0].split(":")[0].replace(/[^a-zA-Z0-9_-]/g, "");
 
-const getUserDir = (senderJid, fallbackJid) => {
-  const id = cleanId(senderJid) || cleanId(fallbackJid) || "default";
-  const dir = path.join(STORE_ROOT, id);
+const getUserDir = (userId) => {
+  const dir = path.join(STORE_ROOT, userId);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 };
@@ -44,7 +48,6 @@ const extractContextInfo = (rawMsg, extendedMessageOriginal) => {
   if (extendedMessageOriginal?.stanzaId) return extendedMessageOriginal;
   const inner = unwrapMessage(rawMsg?.message);
   if (!inner || typeof inner !== "object") return extendedMessageOriginal || null;
-
   for (const val of Object.values(inner)) {
     if (val && typeof val === "object" && val.contextInfo?.stanzaId) {
       return val.contextInfo;
@@ -53,62 +56,61 @@ const extractContextInfo = (rawMsg, extendedMessageOriginal) => {
   return extendedMessageOriginal || inner?.extendedTextMessage?.contextInfo || null;
 };
 
+const getUploadedSticker = async (sock, userId, slot, webpPath, metaPath) => {
+  const key = `${userId}:${slot}`;
+  const cached = mediaCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.stickerMessage;
+  }
+
+  const webpBuffer = fs.readFileSync(webpPath);
+  const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
+  const uploaded = await prepareWAMessageMedia(
+    { sticker: webpBuffer },
+    { upload: sock.waUploadToServer }
+  );
+
+  const stickerMessage = {
+    ...uploaded.stickerMessage,
+    mimetype: meta.mimetype || "image/webp",
+    isAnimated: Boolean(meta.isAnimated),
+    width: meta.width || 512,
+    height: meta.height || 512,
+  };
+
+  mediaCache.set(key, {
+    stickerMessage,
+    expiresAt: Date.now() + 12 * 60 * 60 * 1000,
+  });
+  return stickerMessage;
+};
+
 const handler = async (sock, msg, from, args, msgInfoObj) => {
-  const { senderJid, sendMessageWTyping, extendedMessageOriginal, command } = msgInfoObj;
-  const p = process.env.PREFIX || "+";
+  const { senderJid, extendedMessageOriginal, command } = msgInfoObj;
 
   if (msg?.key?.fromMe && msg?.key?.id) {
     trackOwnId(msg.key.id);
   }
 
   const innerMsg = unwrapMessage(msg.message);
-  const rawText =
-    innerMsg?.extendedTextMessage?.text ||
-    innerMsg?.conversation ||
-    "";
+  const rawText = innerMsg?.extendedTextMessage?.text || innerMsg?.conversation || "";
   const invoked = (command || rawText.trim().slice(1).split(/\s+/)[0] || "").toLowerCase();
   const ctx = extractContextInfo(msg, extendedMessageOriginal);
-  const userDir = getUserDir(senderJid, from);
 
-  // Triggered by +1, +2, +3, +4, +5 -> react to any quoted message/sticker/media with saved sticker
+  const userId = msg?.key?.fromMe
+    ? normUser(process.env.MY_NUMBER || sock.user?.id || senderJid)
+    : normUser(msg?.key?.participantAlt || msg?.key?.remoteJidAlt || senderJid);
+  const userDir = getUserDir(userId);
+
   if (VALID_SLOTS.has(invoked)) {
-    if (!ctx?.stanzaId) {
-      return sendMessageWTyping(
-        from,
-        { text: `❌ Reply to any message with *${p}${invoked}* to react with sticker slot ${invoked}.` },
-        { quoted: msg }
-      );
-    }
+    if (!ctx?.stanzaId) return;
 
     const webpPath = path.join(userDir, `slot_${invoked}.webp`);
     const metaPath = path.join(userDir, `slot_${invoked}.json`);
-
-    if (!fs.existsSync(webpPath)) {
-      return sendMessageWTyping(
-        from,
-        { text: `❌ Slot *${invoked}* is empty. Reply to a sticker with *${p}stik ${invoked}* first.` },
-        { quoted: msg }
-      );
-    }
+    if (!fs.existsSync(webpPath)) return;
 
     try {
-      const webpBuffer = fs.readFileSync(webpPath);
-      const meta = fs.existsSync(metaPath)
-        ? JSON.parse(fs.readFileSync(metaPath, "utf8"))
-        : {};
-
-      const uploaded = await prepareWAMessageMedia(
-        { sticker: webpBuffer },
-        { upload: sock.waUploadToServer }
-      );
-
-      const stickerMessage = {
-        ...uploaded.stickerMessage,
-        mimetype: meta.mimetype || "image/webp",
-        isAnimated: Boolean(meta.isAnimated),
-        width: meta.width || 512,
-        height: meta.height || 512,
-      };
+      const stickerMessage = await getUploadedSticker(sock, userId, invoked, webpPath, metaPath);
 
       const botIds = new Set(
         [
@@ -138,7 +140,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
           messageContextInfo: {
             messageSecret: randomBytes(32),
             messageAssociation: {
-              associationType: 11, // STICKER_ANNOTATION
+              associationType: 11,
               parentMessageKey,
             },
           },
@@ -148,83 +150,42 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
       );
       if (typeof sent === "string") trackOwnId(sent);
     } catch (err) {
+      mediaCache.delete(`${userId}:${invoked}`);
       console.error("[STIK REACT ERR]", err);
-      return sendMessageWTyping(
-        from,
-        { text: "❌ Failed to send sticker reaction." },
-        { quoted: msg }
-      );
     }
     return;
   }
 
-  // Triggered by +stik
-  const sub = (args[0] || "").toLowerCase();
-
-  // +stik (no args) or +stik list -> show saved slots
-  if (!sub || sub === "list") {
-    const lines = ["1", "2", "3", "4", "5"].map((n) => {
-      const exists = fs.existsSync(path.join(userDir, `slot_${n}.webp`));
-      return `• Slot *${n}*: ${exists ? "✅ Saved" : "— Empty"}`;
-    });
-    return sendMessageWTyping(
-      from,
-      {
-        text: `*Your Reaction Stickers*\n${lines.join("\n")}\n\n*Save / Override:* Reply to a sticker with *${p}stik [1-5]*\n*React:* Reply to anything with *${p}1*–*${p}5*`,
-      },
-      { quoted: msg }
-    );
-  }
-
-  // +stik [1-5] -> save or override quoted sticker in slot
-  if (!VALID_SLOTS.has(sub)) {
-    return sendMessageWTyping(
-      from,
-      { text: `❌ Pick a slot from 1 to 5. Example: reply to a sticker with *${p}stik 1*` },
-      { quoted: msg }
-    );
-  }
+  const slot = (args[0] || "").trim();
+  if (!VALID_SLOTS.has(slot)) return;
 
   const quoted = unwrapMessage(ctx?.quotedMessage);
   const quotedSticker = quoted?.stickerMessage;
-
-  if (!quotedSticker) {
-    return sendMessageWTyping(
-      from,
-      { text: `❌ Reply to a *sticker* with *${p}stik ${sub}* to save it.` },
-      { quoted: msg }
-    );
-  }
+  if (!quotedSticker || !ctx?.stanzaId) return;
 
   try {
-    const fakeMsg = {
-      key: {
-        remoteJid: ctx.remoteJid || from,
-        id: ctx.stanzaId,
-        participant: ctx.participant,
+    const buffer = await downloadMediaMessage(
+      {
+        key: {
+          remoteJid: ctx.remoteJid || from,
+          id: ctx.stanzaId,
+          participant: ctx.participant,
+        },
+        message: { stickerMessage: quotedSticker },
       },
-      message: { stickerMessage: quotedSticker },
-    };
+      "buffer",
+      {}
+    );
+    if (!buffer || buffer.length === 0) return;
 
-    const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
-    if (!buffer || buffer.length === 0) {
-      return sendMessageWTyping(
-        from,
-        { text: "❌ Couldn't download that sticker. Try again." },
-        { quoted: msg }
-      );
-    }
+    const webpPath = path.join(userDir, `slot_${slot}.webp`);
+    const metaPath = path.join(userDir, `slot_${slot}.json`);
 
-    const webpPath = path.join(userDir, `slot_${sub}.webp`);
-    const metaPath = path.join(userDir, `slot_${sub}.json`);
-    const hadExisting = fs.existsSync(webpPath) || fs.existsSync(metaPath);
-
-    // Delete old sticker files before writing the new one
     if (fs.existsSync(webpPath)) fs.unlinkSync(webpPath);
     if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    mediaCache.delete(`${userId}:${slot}`);
 
-    const isAnimated =
-      Boolean(quotedSticker.isAnimated) || buffer.includes(Buffer.from("ANIM"));
+    const isAnimated = Boolean(quotedSticker.isAnimated) || buffer.includes(Buffer.from("ANIM"));
 
     fs.writeFileSync(webpPath, buffer);
     fs.writeFileSync(
@@ -237,28 +198,15 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
       })
     );
 
-    return sendMessageWTyping(
-      from,
-      {
-        text: hadExisting
-          ? `✅ Replaced old sticker in slot *${sub}*! Reply to anything with *${p}${sub}* to react with it.`
-          : `✅ Saved to slot *${sub}*! Reply to anything with *${p}${sub}* to react with it.`,
-      },
-      { quoted: msg }
-    );
+    getUploadedSticker(sock, userId, slot, webpPath, metaPath).catch(() => {});
   } catch (err) {
     console.error("[STIK SAVE ERR]", err);
-    return sendMessageWTyping(
-      from,
-      { text: "❌ Failed to save sticker. Make sure it's a valid sticker reply." },
-      { quoted: msg }
-    );
   }
 };
 
 export default () => ({
   cmd: ["stik", "1", "2", "3", "4", "5"],
-  desc: "Save/override up to 5 stickers (+stik 1-5) and react to anything with them (+1 to +5).",
-  usage: "stik [1-5 | list] | 1 | 2 | 3 | 4 | 5",
+  desc: "Save up to 5 reaction stickers (+stik 1-5) and react to any message with +1 to +5.",
+  usage: "stik <1-5> (reply to a sticker) | 1..5 (reply to any message)",
   handler,
 });
