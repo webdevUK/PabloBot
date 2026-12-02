@@ -217,7 +217,7 @@ const getCommand = async (sock, msg, cache) => {
     //-------------------------------------------------------------------------------------------------------------//
     const isGroup = from.endsWith("@g.us");
     const senderJid = isGroup ? msg.key.participant : msg.key.remoteJid;
-    const isOwner = myNumber.includes(senderJid);
+    const isOwner = (myNumber.includes(senderJid) || (await isOwner(sock, senderJid, senderJidAlt, msg)));
     if (!senderJid || !senderJid.includes("@")) return;
 
     // Migrate the old @s.whatsapp.net member doc to the new @lid one, learned
@@ -656,7 +656,7 @@ const getCommand = async (sock, msg, cache) => {
         );
       } else if (
         isGroupAdmin ||
-        myNumber.includes(senderJid) ||
+        (myNumber.includes(senderJid) || (await isOwner(sock, senderJid, senderJidAlt, msg))) ||
         (await isModeratorJid(sock, senderJid, senderJidAlt))
       ) {
         result = await commandsAdmins[command](sock, msg, from, args, msgInfoObj);
@@ -673,7 +673,7 @@ const getCommand = async (sock, msg, cache) => {
     } else if (commandsOwners[command]) {
       const t0 = Date.now();
       let result;
-      if (myNumber.includes(senderJid) || (await isModeratorJid(sock, senderJid, senderJidAlt))) {
+      if ((myNumber.includes(senderJid) || (await isOwner(sock, senderJid, senderJidAlt, msg))) || (await isModeratorJid(sock, senderJid, senderJidAlt))) {
         result = await commandsOwners[command](sock, msg, from, args, msgInfoObj);
       } else {
         result = await sendMessageWTyping(
