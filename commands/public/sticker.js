@@ -29,7 +29,6 @@ if (!ffmpegPath1) {
 
 ffmpeg.setFfmpegPath(ffmpegPath1);
 
-// Derive ffprobe path alongside ffmpeg if available
 const ffprobePath1 = ffmpegPath1.endsWith("ffmpeg")
   ? ffmpegPath1.replace(/ffmpeg$/, "ffprobe")
   : "ffprobe";
@@ -82,10 +81,12 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
   let packName = savedStealText || "eva";
   let authorName = savedStealText ? undefined : "jacktheboss220";
 
-  const isPackIncluded = args.includes("pack");
-  const isAuthorIncluded = args.includes("author");
+  const lowerArgs = args.map((a) => a.toLowerCase());
+  const isKeep = lowerArgs.some((a) => ["keep", "full", "nocrop"].includes(a));
+  const isPackIncluded = lowerArgs.includes("pack");
+  const isAuthorIncluded = lowerArgs.includes("author");
 
-  if (!args.includes("nometadata") && typeof evv === "string") {
+  if (!lowerArgs.includes("nometadata") && typeof evv === "string") {
     if (isPackIncluded && evv.includes("pack")) {
       packName = evv.split("pack")[1].split("author")[0].trim() || packName;
     }
@@ -94,7 +95,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
     }
   }
 
-  // Default crop logic
+  // Default square crop expressions
   let cropXExpr = `(iw-min(iw,ih))/2`;
   let cropYExpr = `(ih-min(iw,ih))/2`;
 
@@ -102,9 +103,9 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
   let dirFound = null;
   let dirIndex = -1;
 
-  for (let i = 0; i < args.length; i++) {
-    if (directions.includes(args[i].toLowerCase())) {
-      dirFound = args[i].toLowerCase();
+  for (let i = 0; i < lowerArgs.length; i++) {
+    if (directions.includes(lowerArgs[i])) {
+      dirFound = lowerArgs[i];
       dirIndex = i;
       break;
     }
@@ -170,7 +171,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
           );
         }
 
-        // Slicer logic: for clips in 20–30s range, cut in half first (e.g. 30s -> 15s) to ease processing
+        // Pre-slice 20–30s clips in half first to speed up encoding
         if (duration !== null && duration >= 20 && duration <= MAX_VIDEO_DURATION_SEC) {
           preSlicedMedia = getRandom(".mp4");
           const halfSec = Number((duration / 2).toFixed(2));
@@ -178,7 +179,6 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
             await sliceHalfVideo(media, halfSec, preSlicedMedia);
             sourceForSticker = preSlicedMedia;
           } catch {
-            // Fall back to original media if stream-copy slice fails
             memoryManager.safeUnlink(preSlicedMedia);
             preSlicedMedia = null;
             sourceForSticker = media;
@@ -217,12 +217,12 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
   async function buildSticker(inputSource) {
     const ran = getRandom(".webp");
 
-    // Start at full resolution/fps/quality; only compress further if output exceeds 1000 KB
+    // Static images start at high quality (95) so under-1000KB images pass in 1 shot without losing clarity
     const settings = {
       width: 512,
       height: 512,
       fps: 15,
-      quality: 75,
+      quality: isVideoType ? 75 : 95,
     };
 
     const maxAttempts = 8;
@@ -242,9 +242,9 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
           `[STICKER] Size ${Math.round(stats.size / 1024)}KB exceeds 1000KB. Compression pass ${attempts}...`
         );
 
-        if (settings.quality > 35) {
-          settings.quality = Math.max(35, settings.quality - 15);
-        } else if (settings.fps > 12) {
+        if (settings.quality > 40) {
+          settings.quality = Math.max(40, settings.quality - 15);
+        } else if (isVideoType && settings.fps > 12) {
           settings.fps = Math.max(12, settings.fps - 3);
         } else if (settings.width > 500) {
           settings.width = 500;
@@ -280,7 +280,11 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 
   function processFFmpeg(inputPath, outputPath, set, isVid) {
     return new Promise((resolve, reject) => {
-      const cropFilter = `crop=w='min(iw,ih)':h='min(iw,ih)':x='${cropXExpr}':y='${cropYExpr}',scale=${set.width}:${set.height},fps=${set.fps}`;
+      const baseFilter = isKeep
+        ? `scale=${set.width}:${set.height}:force_original_aspect_ratio=decrease,pad=${set.width}:${set.height}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba`
+        : `crop=w='min(iw,ih)':h='min(iw,ih)':x='${cropXExpr}':y='${cropYExpr}',scale=${set.width}:${set.height}`;
+
+      const vf = isVid ? `${baseFilter},fps=${set.fps}` : baseFilter;
       const cmd = ffmpeg(inputPath);
 
       if (isVid) {
@@ -292,24 +296,23 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
         ]);
       }
 
+      const outOpts = [
+        "-vcodec", "libwebp",
+        "-lossless", "0",
+        "-compression_level", "6",
+        "-q:v", `${set.quality}`,
+        "-loop", "0",
+        "-preset", "default",
+        "-an",
+      ];
+
+      if (isVid) {
+        outOpts.push("-fps_mode", "passthrough");
+      }
+
       cmd
-        .videoFilters(cropFilter)
-        .outputOptions([
-          `-vcodec`,
-          `libwebp`,
-          `-lossless`,
-          `0`,
-          `-compression_level`,
-          `6`,
-          `-q:v`,
-          `${set.quality}`,
-          `-loop`,
-          `0`,
-          `-preset`,
-          `default`,
-          `-an`,
-          "-fps_mode", "passthrough",
-        ])
+        .videoFilters(vf)
+        .outputOptions(outOpts)
         .toFormat("webp")
         .on("end", resolve)
         .on("error", reject)
@@ -320,8 +323,8 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 
 export default () => ({
   cmd: ["sticker", "s"],
-  desc: "Turn an image or video (up to 30s) into a sticker with 10s trim and <1000KB auto-compression.",
+  desc: "Turn an image or video (up to 30s) into a sticker. Crops square by default or use 'keep' for full frame.",
   usage:
-    "sticker | s [pack <packname>] [author <authorname>] [left/right/up/down] [0-100] [nometadata]",
+    "sticker | s [keep] [pack <packname>] [author <authorname>] [left/right/up/down] [0-100] [nometadata]",
   handler,
 });
