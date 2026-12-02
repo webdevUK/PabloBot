@@ -258,9 +258,16 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
         }
       }
 
-      const stickerBuffer = isVideoType
-        ? await readFile(ran)
-        : await WSF.setMetadata(packName, authorName, ran);
+      let stickerBuffer;
+      if (isVideoType) {
+        stickerBuffer = await readFile(ran);
+      } else {
+        try {
+          stickerBuffer = await WSF.setMetadata(packName, authorName, ran);
+        } catch {
+          stickerBuffer = await readFile(ran);
+        }
+      }
 
       await sendMessageWTyping(from, { sticker: Buffer.from(stickerBuffer) }, { quoted: msg });
     } catch (err) {
